@@ -32,6 +32,18 @@ Each file in the mount corresponds to one identity loaded into the agent.
 The filename is derived from the identity's comment, with a
 .I .pub
 suffix; file contents are the public key in OpenSSH single\-line format.
+Slashes, control characters and whitespace in the comment become
+.BR _ .
+A key without a usable comment is named after its algorithm and a short
+SHA256 fingerprint, for example
+.IR ed25519\-SHA256_C_9O1TB2.pub .
+If several keys share a comment, the first one in the agent keeps
+.I <comment>.pub
+and each other one becomes
+.IR <comment>_<algorithm>\-SHA256_<fingerprint>.pub ,
+a name that depends only on the key and never refers to a different one.
+Which key gets the plain name follows the agent's order, so give keys
+distinct comments if you need every path to stay fixed.
 OpenSSH certificates loaded into the agent (see
 .BR ssh\-add (1))
 appear alongside regular keys, with their full certificate string as
