@@ -10,16 +10,19 @@ use fuser::{
     FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry,
     Request,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // TTL settings
 const TTL: Duration = Duration::from_secs(1);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const AGENT_TIMEOUT: Duration = Duration::from_secs(3);
+const AGENT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 const ROOT_INO: u64 = 1;
 
@@ -36,6 +39,9 @@ struct SshAgentFs {
     name_to_ino: HashMap<String, u64>,
     next_ino: u64,
     last_refresh: SystemTime,
+    next_refresh: SystemTime,
+    agent_error: Option<String>,
+    reported_skips: HashSet<String>,
     uid: u32,
     gid: u32,
 }
@@ -49,39 +55,46 @@ impl SshAgentFs {
             next_ino: 2,
             // Force first refresh on first call.
             last_refresh: UNIX_EPOCH,
+            next_refresh: UNIX_EPOCH,
+            agent_error: None,
+            reported_skips: HashSet::new(),
             uid: unsafe { libc::getuid() },
             gid: unsafe { libc::getgid() },
         }
     }
 
     /// Re-query the agent and rebuild entry tables. If ssh-agent is unreachable, keep whatever was cached.
-    fn refresh(&mut self) {
-        let mut client = match Client::connect(Path::new(&self.sock_path)) {
+    /// Returns whether the agent answered.
+    fn refresh(&mut self) -> bool {
+        let mut client = match connect_agent(Path::new(&self.sock_path)) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("ssh-agent-fs: connect failed: {e}");
-                return;
+                self.agent_failed(format!("connect failed: {e}"));
+                return false;
             }
         };
 
         let identities = match client.list_all_identities() {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("ssh-agent-fs: listing identities failed: {e}");
-                return;
+                self.agent_failed(format!("listing identities failed: {e}"));
+                return false;
             }
         };
+        if self.agent_error.take().is_some() {
+            eprintln!("ssh-agent-fs: agent reachable again");
+        }
 
-        let mut new_entries: HashMap<u64, KeyFile> = HashMap::new();
-        let mut new_name_to_ino: HashMap<String, u64> = HashMap::new();
-        let mut name_counts: HashMap<String, u32> = HashMap::new();
+        let mut keys: Vec<KeyInfo> = Vec::new();
+        let mut contents: Vec<Vec<u8>> = Vec::new();
 
         for identity in identities {
-            let (comment, fp_fallback, openssh_result) = match &identity {
+            let (comment, fp_label, openssh_result) = match &identity {
                 Identity::PublicKey(pk) => {
                     let label = fingerprint_label(
                         pk.algorithm().as_str(),
                         &pk.fingerprint(ssh_key::HashAlg::Sha256),
+                        false,
                     );
                     (pk.comment().to_string(), label, pk.to_openssh())
                 }
@@ -89,33 +102,39 @@ impl SshAgentFs {
                     let label = fingerprint_label(
                         cert.algorithm().as_str(),
                         &cert.public_key().fingerprint(ssh_key::HashAlg::Sha256),
+                        true,
                     );
                     (cert.comment().to_string(), label, cert.to_openssh())
                 }
             };
 
-            let base = sanitize_name(&comment).unwrap_or(fp_fallback);
-            let count = name_counts.entry(base.clone()).or_insert(0);
-            let name = if *count == 0 {
-                format!("{base}.pub")
-            } else {
-                format!("{base}_{count}.pub")
-            };
-            *count += 1;
-
             let openssh = match openssh_result {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("ssh-agent-fs: skipping {name}: {e}");
+                    if self.reported_skips.insert(fp_label.clone()) {
+                        eprintln!("ssh-agent-fs: skipping key {fp_label}: {e}");
+                    }
                     continue;
                 }
             };
             let mut content = openssh.into_bytes();
             content.push(b'\n');
 
-            // Reuse a previously-assigned inode for the same name so that open file handles survive a refresh.
-            let ino = match self.name_to_ino.get(&name) {
-                Some(&ino) => ino,
+            keys.push(KeyInfo { comment, fp_label });
+            contents.push(content);
+        }
+
+        let mut new_entries: HashMap<u64, KeyFile> = HashMap::new();
+        let mut new_name_to_ino: HashMap<String, u64> = HashMap::new();
+
+        for (name, content) in assign_names(&keys).into_iter().zip(contents) {
+            let previous = self
+                .name_to_ino
+                .get(&name)
+                .copied()
+                .filter(|ino| self.entries.get(ino).is_some_and(|e| e.content == content));
+            let ino = match previous {
+                Some(ino) => ino,
                 None => {
                     let ino = self.next_ino;
                     self.next_ino += 1;
@@ -130,16 +149,28 @@ impl SshAgentFs {
         self.entries = new_entries;
         self.name_to_ino = new_name_to_ino;
         self.last_refresh = SystemTime::now();
+        true
+    }
+
+    /// Record an agent failure, logging it only if it differs from the one
+    /// already reported. Cached keys keep being served meanwhile.
+    fn agent_failed(&mut self, msg: String) {
+        if self.agent_error.as_ref() != Some(&msg) {
+            eprintln!("ssh-agent-fs: {msg} (serving cached keys)");
+            self.agent_error = Some(msg);
+        }
     }
 
     fn maybe_refresh(&mut self) {
-        let stale = SystemTime::now()
-            .duration_since(self.last_refresh)
-            .map(|d| d > REFRESH_INTERVAL)
-            .unwrap_or(true);
-        if stale {
-            self.refresh();
+        if SystemTime::now() < self.next_refresh {
+            return;
         }
+        let wait = if self.refresh() {
+            REFRESH_INTERVAL
+        } else {
+            AGENT_RETRY_INTERVAL
+        };
+        self.next_refresh = SystemTime::now() + wait;
     }
 
     fn file_attr(&self, ino: u64, size: u64) -> FileAttr {
@@ -183,6 +214,59 @@ impl SshAgentFs {
     }
 }
 
+/// Connect to the agent with read and write timeouts, so a hung agent makes
+/// the request fail instead of blocking the filesystem forever.
+fn connect_agent(path: &Path) -> std::io::Result<Client> {
+    let stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(AGENT_TIMEOUT))?;
+    stream.set_write_timeout(Some(AGENT_TIMEOUT))?;
+    Ok(Client::with_read_write(Box::new(stream)))
+}
+
+struct KeyInfo {
+    comment: String,
+    fp_label: String,
+}
+
+/// Choose a filename for every key, in agent order. Names are guaranteed to
+/// be unique.
+///
+/// The first key with a given comment gets `<comment>.pub`. Any further key
+/// with the same comment gets `<comment>_<fingerprint label>.pub`, which
+/// depends only on the key itself, so that name never refers to a different
+/// key when others are added, removed or reordered. (The plain name follows
+/// agent order and can move.) A numeric `_N` suffix is only a last resort for
+/// names that would still collide.
+fn assign_names(keys: &[KeyInfo]) -> Vec<String> {
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut seen_bases: HashSet<String> = HashSet::new();
+    keys.iter()
+        .map(|k| {
+            let base = sanitize_name(&k.comment).unwrap_or_else(|| k.fp_label.clone());
+            let base = if seen_bases.insert(base.clone()) || base == k.fp_label {
+                base
+            } else {
+                format!("{base}_{}", k.fp_label)
+            };
+            let name = unique_name(&base, &taken);
+            taken.insert(name.clone());
+            name
+        })
+        .collect()
+}
+
+/// `<base>.pub` if free, otherwise the first free `<base>_N.pub`.
+fn unique_name(base: &str, taken: &HashSet<String>) -> String {
+    let plain = format!("{base}.pub");
+    if !taken.contains(&plain) {
+        return plain;
+    }
+    (1..)
+        .map(|n| format!("{base}_{n}.pub"))
+        .find(|candidate| !taken.contains(candidate))
+        .expect("an unbounded range always yields a free name")
+}
+
 /// Make a comment safe to use as a single filename component. Returns `None`
 /// if there's nothing left after stripping path-unfriendly chars - the caller
 /// then falls back to a fingerprint-based label.
@@ -203,12 +287,16 @@ fn sanitize_name(s: &str) -> Option<String> {
     }
 }
 
-fn fingerprint_label(algorithm: &str, fp: &ssh_key::Fingerprint) -> String {
+/// Build a stable, filename-safe label from a key's algorithm and SHA256
+/// fingerprint, e.g. `ed25519-SHA256_C_9O1TB2`. Certificates get a `-cert`
+/// marker so they never share a label with their plain key.
+fn fingerprint_label(algorithm: &str, fp: &ssh_key::Fingerprint, is_cert: bool) -> String {
     let algo = algorithm.strip_prefix("ssh-").unwrap_or(algorithm);
-    let algo = algo
-        .strip_suffix("-cert-v01@openssh.com")
-        .map(|base| format!("{base}-cert"))
-        .unwrap_or_else(|| algo.to_string());
+    let algo = if is_cert {
+        format!("{algo}-cert")
+    } else {
+        algo.to_string()
+    };
 
     let suffix: String = fp
         .to_string()
@@ -494,6 +582,51 @@ mod tests {
         assert_eq!(sanitize_name("\t\n  "), None);
     }
 
+    fn key(comment: &str, fp_label: &str) -> KeyInfo {
+        KeyInfo {
+            comment: comment.to_string(),
+            fp_label: fp_label.to_string(),
+        }
+    }
+
+    #[test]
+    fn assign_names_uses_comment_or_fingerprint() {
+        let names = assign_names(&[
+            key("work", "ed25519-SHA256_aaaa"),
+            key("", "rsa-SHA256_bbbb"),
+        ]);
+        assert_eq!(names, ["work.pub", "rsa-SHA256_bbbb.pub"]);
+    }
+
+    #[test]
+    fn assign_names_never_produces_duplicates() {
+        let names = assign_names(&[
+            key("work", "a"),
+            key("work", "b"),
+            key("work_1", "c"),
+            key("work_1", "d"),
+        ]);
+        let unique: HashSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "duplicate names: {names:?}");
+    }
+
+    #[test]
+    fn assign_names_qualifies_duplicate_comments_with_fingerprint() {
+        let names = assign_names(&[
+            key("work", "ed25519-SHA256_aaaa"),
+            key("work", "rsa-SHA256_bbbb"),
+        ]);
+        assert_eq!(names, ["work.pub", "work_rsa-SHA256_bbbb.pub"]);
+    }
+
+    #[test]
+    fn assign_names_duplicate_name_does_not_depend_on_other_keys() {
+        let before = assign_names(&[key("work", "a"), key("work", "b"), key("work", "c")]);
+        let after = assign_names(&[key("work", "a"), key("work", "c")]);
+        assert_eq!(before[2], "work_c.pub");
+        assert_eq!(after[1], "work_c.pub");
+    }
+
     #[test]
     fn fingerprint_label_is_stable_for_known_key() {
         let key_str =
@@ -502,6 +635,7 @@ mod tests {
         let label = fingerprint_label(
             pk.algorithm().as_str(),
             &pk.fingerprint(ssh_key::HashAlg::Sha256),
+            false,
         );
 
         assert!(label.starts_with("ed25519-SHA256_"), "got: {label}");
@@ -517,6 +651,7 @@ mod tests {
         let label2 = fingerprint_label(
             pk.algorithm().as_str(),
             &pk.fingerprint(ssh_key::HashAlg::Sha256),
+            false,
         );
         assert_eq!(label, label2);
     }
@@ -526,19 +661,18 @@ mod tests {
         let key_str =
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAcv0iqu0jysOQa1yqNUYZ02NtFL8Aw3GdMr8wMjqOQy";
         let pk = ssh_key::PublicKey::from_str(key_str).unwrap();
-        let label = fingerprint_label("ssh-ed25519", &pk.fingerprint(ssh_key::HashAlg::Sha256));
+        let fp = pk.fingerprint(ssh_key::HashAlg::Sha256);
+        let label = fingerprint_label("ssh-ed25519", &fp, false);
         assert!(
-            label.starts_with("ed25519-"),
+            label.starts_with("ed25519-SHA256_"),
             "should strip ssh- prefix, got: {label}"
         );
 
-        let cert_label = fingerprint_label(
-            "ssh-ed25519-cert-v01@openssh.com",
-            &pk.fingerprint(ssh_key::HashAlg::Sha256),
-        );
+        let cert_label = fingerprint_label("ssh-ed25519", &fp, true);
         assert!(
-            cert_label.starts_with("ed25519-cert-"),
-            "should reduce the cert-algo name, got: {cert_label}"
+            cert_label.starts_with("ed25519-cert-SHA256_"),
+            "should mark certificates, got: {cert_label}"
         );
+        assert_ne!(label, cert_label);
     }
 }
