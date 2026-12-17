@@ -87,7 +87,15 @@ For each identity in the agent, a file appears in the mount directory named `<sa
   `ed25519-SHA256_C_9O1TB2.pub` or `rsa-SHA256_a4b2c1de.pub`. This is stable
   across runs and across agents; the same key always produces the same
   filename, so it remains a valid `IdentityFile` target.
-- If two keys share a comment, the second becomes `<comment>_1.pub`, etc.
+- If two keys share a comment, the first one in the agent keeps
+  `<comment>.pub` and every other one is named
+  `<comment>_<algorithm>-SHA256_<fingerprint>.pub`, e.g.
+  `work_ed25519-SHA256_C_9O1TB2.pub`. That name depends only on the key, so it
+  never refers to a different key. Which key gets the plain `<comment>.pub`
+  follows the agent's order, so that name can move to another key when keys
+  with the same comment are loaded or removed, and a key falls back to
+  `<comment>.pub` once no other key shares its comment. If you want paths you
+  can always rely on, give every key a distinct comment.
 - Files are read-only (`0o444`). To remove a key, use `ssh-add -d`; the file
   disappears within ~1 second.
 - The identity list is re-queried from the agent on demand, with a 1-second
